@@ -23,40 +23,77 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Apply widest-line and tight-stack production patch
-        run: python scripts/patch_fit_v3.py
-
-      - name: Restore browser-tested production site
+      - name: Enforce production animation timing
+        shell: bash
         run: |
-          mkdir -p _site/assets/fonts assets/fonts
-          base64 --decode build/index.html.gz.b64 | gzip --decompress > index.html
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path('index.html')
+          text = path.read_text(encoding='utf-8')
+
+          marker = "function animationDelay(p,mode)"
+          old_clear = "async function clear(p,token){for(const l of [...p.lines].reverse()){cursor(l,true);if(noanim||reduced){l.typed.textContent='';cursor(l,false,false);continue}let t=l.typed.textContent;while(t){t=t.slice(0,-1);l.typed.textContent=t;await sleep(20,token,p)}cursor(l,false,false)}}"
+          old_type = "async function type(p,lines,token){for(let i=0;i<p.lines.length;i++){const l=p.lines[i];cursor(l,true);l.typed.textContent='';if(noanim||reduced)l.typed.textContent=lines[i];else for(const ch of lines[i]){l.typed.textContent+=ch;await sleep(p.name==='centre'?38:32,token,p)}cursor(l,false,i===2)}}"
+
+          timing = "function animationDelay(p,mode){const lang=(p.msg.lang||'').toLowerCase(),chinese=lang==='zh'||lang.startsWith('zh-');if(mode==='delete')return chinese?40:20;if(p.name==='centre')return 38;return chinese?64:32}"
+          new_clear = "async function clear(p,token){for(const l of [...p.lines].reverse()){cursor(l,true);if(noanim||reduced){l.typed.textContent='';cursor(l,false,false);continue}let t=l.typed.textContent;while(t){t=t.slice(0,-1);l.typed.textContent=t;await sleep(animationDelay(p,'delete'),token,p)}cursor(l,false,false)}}"
+          new_type = "async function type(p,lines,token){for(let i=0;i<p.lines.length;i++){const l=p.lines[i];cursor(l,true);l.typed.textContent='';if(noanim||reduced)l.typed.textContent=lines[i];else for(const ch of lines[i]){l.typed.textContent+=ch;await sleep(animationDelay(p,'type'),token,p)}cursor(l,false,i===2)}}"
+
+          if marker not in text:
+              if text.count(old_clear) != 1:
+                  raise SystemExit(f'Expected one production clear timing function, found {text.count(old_clear)}')
+              if text.count(old_type) != 1:
+                  raise SystemExit(f'Expected one production type timing function, found {text.count(old_type)}')
+              text = text.replace(old_clear, timing + '\n' + new_clear, 1)
+              text = text.replace(old_type, new_type, 1)
+              path.write_text(text, encoding='utf-8')
+
+          final = path.read_text(encoding='utf-8')
+          required = [
+              marker,
+              "return chinese?40:20",
+              "return chinese?64:32",
+              "await sleep(animationDelay(p,'delete'),token,p)",
+              "await sleep(animationDelay(p,'type'),token,p)",
+          ]
+          for value in required:
+              if value not in final:
+                  raise SystemExit(f'Missing timing safeguard: {value}')
+          if old_type in final:
+              raise SystemExit('Old uniform side-panel typing timing is still present')
+
+          print('Chinese delete timing: 40 ms per character')
+          print('Chinese type timing: 64 ms per character')
+          print('Other side panels remain: 20 ms delete / 32 ms type')
+          print('Centre panel remains: 38 ms type')
+          PY
+
+      - name: Verify repository-hosted production assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s index.html
+          test -s tight-spacing.css
+          test -s assets/fonts/PT_Serif-Web-Bold.ttf
+          test -s assets/fonts/OpenSans-Variable.ttf
+          ! grep -Eiq 'fonts\.googleapis\.com|fonts\.gstatic\.com' index.html
+
+      - name: Prepare production site
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site/assets/fonts
           cp index.html _site/index.html
           cp tight-spacing.css _site/tight-spacing.css
           cp robots.txt _site/robots.txt
+          cp assets/fonts/PT_Serif-Web-Bold.ttf _site/assets/fonts/
+          cp assets/fonts/OpenSans-Variable.ttf _site/assets/fonts/
+          cp assets/fonts/PTSerif-OFL.txt _site/assets/fonts/
+          cp assets/fonts/OpenSans-OFL.txt _site/assets/fonts/
           touch _site/.nojekyll
-
-      - name: Vendor exact PT Serif and Open Sans files
-        run: |
-          curl --fail --location --retry 3 \
-            https://raw.githubusercontent.com/creative-innovation-labs-bmc/Melbl8-Clock04-PT-Serif/main/assets/fonts/PT_Serif-Web-Bold.ttf \
-            --output assets/fonts/PT_Serif-Web-Bold.ttf
-          curl --fail --location --retry 3 \
-            https://raw.githubusercontent.com/creative-innovation-labs-bmc/Melbl8-Clock04-PT-Serif/main/assets/fonts/OpenSans-Variable.ttf \
-            --output assets/fonts/OpenSans-Variable.ttf
-          curl --fail --location --retry 3 \
-            https://raw.githubusercontent.com/googlefonts/opensans/main/OFL.txt \
-            --output assets/fonts/OpenSans-OFL.txt
-          curl --fail --location --retry 3 \
-            https://raw.githubusercontent.com/google/fonts/main/ofl/ptserif/OFL.txt \
-            --output assets/fonts/PTSerif-OFL.txt || cp assets/fonts/OpenSans-OFL.txt assets/fonts/PTSerif-OFL.txt
-          cat > assets/fonts/SOURCES.md <<'EOF'
-          # Font sources
-
-          - PT Serif Bold: copied from the previously vendored official Google Fonts file in Melbl8-Clock04-PT-Serif.
-          - Open Sans variable: copied from the previously vendored official Google Fonts file in Melbl8-Clock04-PT-Serif.
-          - Both font families are distributed under the SIL Open Font License 1.1.
-          EOF
-          cp assets/fonts/* _site/assets/fonts/
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
@@ -65,15 +102,37 @@ jobs:
       - id: deployment
         uses: actions/deploy-pages@v4
 
-      - name: Commit production site and fonts to repository
-        if: github.actor != 'github-actions[bot]'
+      - name: Verify live Clock 06 animation and fonts
+        shell: bash
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 8 --retry-delay 3 \
+            "$PAGE_URL" -o /tmp/index.html
+          grep -F "function animationDelay(p,mode)" /tmp/index.html
+          grep -F "return chinese?40:20" /tmp/index.html
+          grep -F "return chinese?64:32" /tmp/index.html
+          ! grep -Eiq 'fonts\.googleapis\.com|fonts\.gstatic\.com' /tmp/index.html
+
+          curl --fail --silent --show-error --location --retry 8 --retry-delay 3 \
+            "${PAGE_URL%/}/assets/fonts/PT_Serif-Web-Bold.ttf" -o /tmp/pt-serif.ttf
+          curl --fail --silent --show-error --location --retry 8 --retry-delay 3 \
+            "${PAGE_URL%/}/assets/fonts/OpenSans-Variable.ttf" -o /tmp/open-sans.ttf
+          test "$(stat -c%s /tmp/pt-serif.ttf)" -gt 50000
+          test "$(stat -c%s /tmp/open-sans.ttf)" -gt 100000
+
+      - name: Commit canonical production timing
+        if: github.actor != 'github-actions[bot]'
+        shell: bash
+        run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add index.html build/index.html.gz.b64 tight-spacing.css assets/fonts
+          git add index.html
           if git diff --cached --quiet; then
-            echo "Repository files already current."
+            echo "Production timing already current."
           else
-            git commit -m "Vendor production site, fit logic and fonts [skip ci]"
+            git commit -m "Slow Chinese Clock 06 text animation [skip ci]"
             git push
           fi
